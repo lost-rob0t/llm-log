@@ -1,0 +1,20 @@
+:PROPERTIES:
+:ID:       llm-log-operator-outbound-client-profiles
+:END:
+#+title: Operator-selected outbound profiles separate provenance from egress presentation
+#+filetags: :llm-log:solution:privacy:transport:
+
+* Resolves
+[[id:llm-log-client-metadata-leaks-egress-identity][Local client identity and SDK fingerprints leak to providers on egress]]
+
+* Invariants
+An operator JSON profile (=--outbound-profile=, schema version 1) normalizes
+=User-Agent= and =X-Title= and strips a bounded, validated list of local
+metadata headers on finite HTTP and WebSocket egress. Removal may never target
+credential or framing headers; profile values reject CR/LF; loading fails
+closed at startup. Without a profile the transport forwards byte-identically.
+
+The capture keeps the client's original headers, so provenance and egress
+presentation remain separate records. Fallback-dispatched retries are not yet
+profiled; they are a later join, as is the Common Lisp transport profile
+(#77). See [[file:../../research/LLM-LOG-RESEARCH-055-outbound-client-profiles.org][design and acceptance contracts]].

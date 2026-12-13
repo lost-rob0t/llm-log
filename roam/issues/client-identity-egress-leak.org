@@ -1,0 +1,16 @@
+:PROPERTIES:
+:ID:       llm-log-client-metadata-leaks-egress-identity
+:END:
+#+title: Local client identity and SDK fingerprints leak to providers on egress
+#+filetags: :llm-log:issue:privacy:transport:
+
+Every harness behind the proxy (OpenCode, Codex, Claude Code, gptel, Hermes,
+OpenClaw, Agent Zero) forwards its own =User-Agent= and SDK fingerprint
+headers (=x-stainless-*=, =x-app=, app-attribution) to providers verbatim, so
+providers can distinguish clients sharing one quota group and profile local
+tooling. Stripping them unconditionally would break operators who need a
+stable presented identity, and rewriting recorded captures would destroy
+provenance.
+
+* Implemented resolution
+- [[id:llm-log-operator-outbound-client-profiles][Operator-selected outbound profiles separate provenance from egress presentation]]
