@@ -3,17 +3,22 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
+import hmac
+import os
 import time
 import uuid
 from datetime import datetime, timezone
 from typing import Mapping, Protocol
 
-from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
+from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, WSMsgType, web
 
 from .analytics import install_analytics_routes
 from .expert_adapter import SubprocessExpertPlane
 from .expert_capture import expert_response_payload, expert_usage_payload
-from .recorder import CaptureEvent, RecorderActor, WebSocketFrame
+from .recorder import CaptureEvent, RecorderActor, WebSocketFrame, token_usage, provider_usage, provider_metadata
+from .privacy import credential_values, redact_known
+from .routing import FALLBACK_VIA_MARKER, FallbackPolicy, ProviderPolicyConflict, account_scope, classify_exhaustion
 
 _HOP_BY_HOP = {
     "connection",
@@ -25,7 +30,17 @@ _HOP_BY_HOP = {
     "transfer-encoding",
     "upgrade",
 }
-_REQUEST_DROP = _HOP_BY_HOP | {"host", "content-length"}
+_INTERNAL_ATTRIBUTION_HEADERS = {
+    "x-llm-log-company",
+    "x-llm-log-worker",
+    "x-llm-log-agent",
+    "x-llm-log-session",
+    "x-llm-log-task",
+    "x-llm-log-correlation-id",
+    "x-llm-log-causation-id",
+    "x-llm-log-plan",
+}
+_REQUEST_DROP = _HOP_BY_HOP | {"host", "content-length"} | _INTERNAL_ATTRIBUTION_HEADERS
 _RESPONSE_DROP = _HOP_BY_HOP
 _WS_REQUEST_DROP = _REQUEST_DROP | {
     "sec-websocket-key",
@@ -34,6 +49,7 @@ _WS_REQUEST_DROP = _REQUEST_DROP | {
     "sec-websocket-protocol",
 }
 _SESSION_KEY = web.AppKey("session", ClientSession)
+_RECORDER_KEY = web.AppKey("recorder", RecorderActor)
 
 
 class Classifier(Protocol):
@@ -49,14 +65,14 @@ def _now() -> str:
 
 
 def _request_headers(headers: Mapping[str, str]) -> dict[str, str]:
-    return {name: value for name, value in headers.items() if name.lower() not in _REQUEST_DROP}
+    return {name: value for name, value in headers.items() if name.lower() not in _REQUEST_DROP and not name.lower().startswith("x-llm-log-")}
 
 
 def _websocket_request_headers(headers: Mapping[str, str]) -> dict[str, str]:
     return {
         name: value
         for name, value in headers.items()
-        if name.lower() not in _WS_REQUEST_DROP
+        if name.lower() not in _WS_REQUEST_DROP and not name.lower().startswith("x-llm-log-")
     }
 
 
@@ -199,23 +215,8 @@ async def _expert_ingest(expert_plane, event: CaptureEvent, request_body: bytes)
         task_id="proxy",
     )
 
-    message = _extract_user_message(request_body)
-    if message and hasattr(expert_plane, "classify_request"):
-        await _best_effort_expert_call(
-            expert_plane.classify_request,
-            event_id=event.event_id,
-            payload={
-                **payload,
-                "message": message,
-                "user_message_id": "um-" + event.event_id[:8],
-                "request_id": event.event_id,
-                "client": "proxy",
-            },
-            session_id="proxy",
-            task_id="proxy",
-        )
-
     captured = event.as_json()
+
     if hasattr(expert_plane, "observe_response"):
         try:
             response_payload = expert_response_payload(captured)
@@ -244,6 +245,27 @@ async def _expert_ingest(expert_plane, event: CaptureEvent, request_body: bytes)
                 task_id="proxy",
             )
 
+    if hasattr(expert_plane, "record_outcome_evidence"):
+        from .session_mining import replay_mined_failures
+        await replay_mined_failures(expert_plane, captured)
+
+    safe_body = event.request_body.get("text", "").encode("utf-8")
+    message = _extract_user_message(safe_body)
+    if message and hasattr(expert_plane, "classify_request"):
+        await _best_effort_expert_call(
+            expert_plane.classify_request,
+            event_id=event.event_id,
+            payload={
+                **payload,
+                "message": message,
+                "user_message_id": "um-" + event.event_id[:8],
+                "request_id": event.event_id,
+                "client": "proxy",
+            },
+            session_id="proxy",
+            task_id="proxy",
+        )
+
 
 def _schedule_expert_ingest(
     app: web.Application,
@@ -253,6 +275,7 @@ def _schedule_expert_ingest(
 ) -> None:
     if expert_plane is None or not hasattr(expert_plane, "observe_request"):
         return
+    event = app[_RECORDER_KEY].prepare(event)
     tasks = app[_INGEST_TASKS_KEY]
     task = asyncio.create_task(
         _expert_ingest(expert_plane, event, request_body),
@@ -270,29 +293,32 @@ async def _relay_websocket(
     recorder: RecorderActor,
     event_id: str,
     direction: str,
+    known_secrets: set[str],
 ) -> None:
     async for message in source:
         if message.type == WSMsgType.TEXT:
             raw = message.data.encode("utf-8")
             captured.extend(_websocket_frame(message.type, message.data))
+            known_secrets.update(credential_values(raw))
             await recorder.journal_frame(
                 WebSocketFrame.from_bytes(
                     event_id=event_id,
                     direction=direction,
                     frame_type="text",
-                    payload=raw,
+                    payload=redact_known(raw, known_secrets),
                     timestamp=_now(),
                 )
             )
             await target.send_str(message.data)
         elif message.type == WSMsgType.BINARY:
             captured.extend(_websocket_frame(message.type, message.data))
+            known_secrets.update(credential_values(message.data))
             await recorder.journal_frame(
                 WebSocketFrame.from_bytes(
                     event_id=event_id,
                     direction=direction,
                     frame_type="binary",
-                    payload=message.data,
+                    payload=redact_known(message.data, known_secrets),
                     timestamp=_now(),
                 )
             )
@@ -302,6 +328,11 @@ async def _relay_websocket(
             if error is not None:
                 raise error
             raise RuntimeError("websocket relay failed")
+    error = source.exception()
+    if error is not None:
+        raise error
+    if getattr(source, "close_code", None) not in (None, 1000, 1001):
+        raise RuntimeError("websocket closed abnormally")
 
 
 async def _proxy_websocket(
@@ -315,6 +346,7 @@ async def _proxy_websocket(
     classifier: Classifier | None,
     session: ClientSession,
     expert_plane: ExpertPlane | None,
+    attribution: Mapping[str, str],
 ) -> web.StreamResponse:
     event_id = str(uuid.uuid4())
     started_at = _now()
@@ -322,6 +354,7 @@ async def _proxy_websocket(
     client_frames = bytearray()
     server_frames = bytearray()
     protocols = _websocket_protocols(request.headers)
+    known_secrets = credential_values(dict(request.headers))
 
     try:
         upstream_socket = await session.ws_connect(
@@ -350,6 +383,11 @@ async def _proxy_websocket(
             latency_ms=round((time.perf_counter() - started) * 1000),
             transport="websocket",
             status_kind="upstream_connect_error",
+            attribution=attribution,
+            final_provider=provider,
+            attempts=[_attempt_record(number=1, provider=provider, model=None, status=502,
+                reason="transport_error", body=failure, headers={}, started_at=started_at,
+                committed=False, terminal_class="transport_failure", policy=None)],
         )
         await recorder.record(event)
         _schedule_expert_ingest(request.app, expert_plane, event, b"")
@@ -361,8 +399,13 @@ async def _proxy_websocket(
         autoping=True,
     )
 
+    tasks = set()
+    relay_failed = False
+    committed = False
+    cancelled = None
     try:
         await downstream.prepare(request)
+        committed = True
         client_to_upstream = asyncio.create_task(
             _relay_websocket(
                 downstream,
@@ -371,6 +414,7 @@ async def _proxy_websocket(
                 recorder=recorder,
                 event_id=event_id,
                 direction="client_to_upstream",
+                known_secrets=known_secrets,
             ),
             name="llm-log-ws-client-to-upstream",
         )
@@ -382,6 +426,7 @@ async def _proxy_websocket(
                 recorder=recorder,
                 event_id=event_id,
                 direction="upstream_to_client",
+                known_secrets=known_secrets,
             ),
             name="llm-log-ws-upstream-to-client",
         )
@@ -389,16 +434,16 @@ async def _proxy_websocket(
         done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()
-        await upstream_socket.close()
-        await downstream.close()
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+    except (Exception, asyncio.CancelledError) as exc:
+        relay_failed = True
+        if isinstance(exc, asyncio.CancelledError):
+            cancelled = exc
     finally:
-        if not upstream_socket.closed:
-            await upstream_socket.close()
-        if not downstream.closed:
-            await downstream.close()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     request_body = bytes(client_frames)
     response_body = bytes(server_frames)
@@ -418,7 +463,7 @@ async def _proxy_websocket(
         query=request.query_string,
         request_headers=request.headers,
         request_body=request_body,
-        response_status=101,
+        response_status=101 if committed else 502,
         response_headers=response_headers,
         response_body=response_body,
         started_at=started_at,
@@ -426,10 +471,78 @@ async def _proxy_websocket(
         latency_ms=round((time.perf_counter() - started) * 1000),
         intents=intents,
         transport="websocket",
+        attribution=attribution,
+        final_provider=provider,
+        attempts=[_attempt_record(number=1, provider=provider, model=None,
+            status=101 if committed else 502,
+            reason=("midstream_failure" if committed else "transport_error") if relay_failed else None,
+            body=response_body, headers=response_headers, started_at=started_at,
+            committed=committed,
+            terminal_class=("midstream_failure" if committed else "transport_failure") if relay_failed else "success",
+            policy=None)],
     )
-    await recorder.record(event)
-    _schedule_expert_ingest(request.app, expert_plane, event, bytes(client_frames))
+    try:
+        await recorder.record(event)
+        _schedule_expert_ingest(request.app, expert_plane, event, bytes(client_frames))
+    finally:
+        await asyncio.gather(upstream_socket.close(), downstream.close(), return_exceptions=True)
+    if cancelled is not None:
+        raise cancelled
+    if not committed:
+        return web.Response(status=502, text="upstream websocket relay failed")
     return downstream
+
+
+def _reported_cost(body: bytes) -> dict | None:
+    try:
+        documents = [json.loads(body)]
+    except (ValueError, UnicodeError):
+        documents = []
+        for line in body.splitlines():
+            line = line.removeprefix(b"data:").strip()
+            try:
+                documents.append(json.loads(line))
+            except (ValueError, UnicodeError):
+                continue
+    costs = []
+
+    def visit(value):
+        if isinstance(value, dict):
+            usage = value.get("usage")
+            if isinstance(usage, dict):
+                cost = usage.get("cost")
+                if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+                    try:
+                        if math.isfinite(cost) and cost >= 0:
+                            costs.append(cost)
+                    except OverflowError:
+                        pass
+            for child in value.values():
+                visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+
+    for document in documents:
+        visit(document)
+    return {"amount": costs[-1], "currency": None, "source": "usage.cost"} if costs else None
+
+
+def _attempt_record(*, number: int, provider: str, model: str | None, status: int,
+                    reason: str | None, body: bytes, headers: Mapping[str, str],
+                    started_at: str, committed: bool, terminal_class: str,
+                    policy: FallbackPolicy | None) -> dict:
+    incoming, outgoing = token_usage(body)
+    usage = provider_usage(body)
+    total = usage.get("reported_total_tokens")
+    if total is None and incoming is not None and outgoing is not None:
+        total = incoming + outgoing
+    return dict(attempt_number=number, provider=provider, model=model, status=status,
+                reason=reason, input_tokens=incoming, output_tokens=outgoing, total_tokens=total,
+                **usage, provider_metadata=provider_metadata(headers, body),
+                started_at=started_at, completed_at=_now(), downstream_committed=committed,
+                terminal_class=terminal_class, policy_version=policy.policy_version if policy else None,
+                rule_version="exhaustion-v1", cost=_reported_cost(body))
 
 
 def build_app(
@@ -440,15 +553,20 @@ def build_app(
     timeout_seconds: float = 600.0,
     expert_plane: ExpertPlane | None = None,
     require_expert_plane: bool = False,
+    fallback_policy: FallbackPolicy | None = None,
+    trusted_attribution_token_env: str | None = None,
+    trusted_attribution: Mapping[str, str] | None = None,
 ) -> web.Application:
     normalized = {name: url.rstrip("/") for name, url in upstreams.items()}
     app = web.Application(client_max_size=1024**3)
+    app[_RECORDER_KEY] = recorder
 
     async def startup(application: web.Application) -> None:
         await recorder.start()
         application[_SESSION_KEY] = ClientSession(
             timeout=ClientTimeout(total=timeout_seconds),
             auto_decompress=False,
+            cookie_jar=DummyCookieJar(),
         )
         application[_INGEST_TASKS_KEY] = set()
         if isinstance(expert_plane, SubprocessExpertPlane):
@@ -485,6 +603,19 @@ def build_app(
         )
 
         session = request.app[_SESSION_KEY]
+        attribution = dict(trusted_attribution or {})
+        trusted_token = os.environ.get(trusted_attribution_token_env, "") if trusted_attribution_token_env else ""
+        supplied_token = request.headers.get("X-LLM-Log-Service-Token", "")
+        if trusted_token and hmac.compare_digest(trusted_token.encode(), supplied_token.encode()):
+            for header, key in (("Worker", "worker"), ("Agent", "agent"), ("Session", "session"),
+                                ("Task", "task"), ("Correlation-Id", "correlation_id"),
+                                ("Causation-Id", "causation_id"), ("Plan", "plan")):
+                value = request.headers.get("X-LLM-Log-" + header)
+                if value and key not in attribution:
+                    attribution[key] = value
+            attribution["trust"] = "authenticated_service"
+        elif attribution:
+            attribution["trust"] = "server_configured"
         if request.headers.get("Upgrade", "").lower() == "websocket":
             return await _proxy_websocket(
                 request,
@@ -496,6 +627,7 @@ def build_app(
                 recorder=recorder,
                 classifier=classifier,
                 session=session,
+                attribution=attribution,
             )
 
         request_body = await request.read()
@@ -508,40 +640,110 @@ def build_app(
         downstream: web.StreamResponse | None = None
         status_kind = "upstream"
 
+        attempts = []
+        final_provider = provider
+        final_upstream = upstream
+        downstream = None
+        model = None
+        status_kind = "upstream"
         try:
-            async with session.request(
-                request.method,
-                upstream_url,
-                headers=_request_headers(request.headers),
-                data=request_body,
-                allow_redirects=False,
-            ) as upstream_response:
-                response_status = upstream_response.status
-                response_headers = upstream_response.headers
-                downstream = web.StreamResponse(
-                    status=upstream_response.status,
-                    reason=upstream_response.reason,
-                    headers=_response_headers(upstream_response.headers),
-                )
-                await downstream.prepare(request)
-                async for chunk in upstream_response.content.iter_chunked(64 * 1024):
-                    response_body.extend(chunk)
-                    await downstream.write(chunk)
-                await downstream.write_eof()
-        except Exception as exc:
-            if not request.protocol.transport or request.protocol.transport.is_closing():
-                raise
-            if downstream is not None and downstream.prepared:
-                status_kind = "upstream_midstream_error"
-                try:
+            parsed = json.loads(request_body)
+            model = parsed.get("model") if isinstance(parsed, dict) else None
+        except (ValueError, UnicodeError):
+            pass
+        scope = account_scope(request.headers)
+        via = ", ".join(value for name, value in request.headers.items() if name.lower() == "via")
+        fallback_loop = FALLBACK_VIA_MARKER in via.lower()
+        fallback = None
+        ineligible_reason = None
+        if fallback_policy is not None and normalized.get(fallback_policy.target_provider) and not request.query_string and not fallback_loop:
+            try:
+                fallback = fallback_policy.request(provider=provider, method=request.method,
+                                                   path="/" + tail, body=request_body, account=scope, check_budget=False)
+            except ProviderPolicyConflict:
+                ineligible_reason = "provider_policy_conflict"
+        using_fallback = bool(fallback and isinstance(model, str) and
+                              fallback_policy.circuit_open(scope, provider, model))
+        if using_fallback:
+            fallback = fallback_policy.request(provider=provider, method=request.method,
+                                               path="/" + tail, body=request_body, account=scope)
+            using_fallback = fallback is not None
+        attempt_url = upstream_url
+        attempt_headers = _request_headers(request.headers)
+        attempt_body = request_body
+        redaction_secrets = set()
+        attempt_model = model
+        retry_reason = "circuit_open" if using_fallback else ineligible_reason
+        try:
+            for attempt_index in range(2):
+                if using_fallback:
+                    final_provider = fallback_policy.target_provider
+                    final_upstream = normalized[final_provider]
+                    attempt_url = final_upstream + "/" + fallback_policy.target_path.lstrip("/")
+                    attempt_body, attempt_headers, attempt_model = fallback
+                    attempt_headers = {**attempt_headers, "Via": ", ".join(filter(None, (via, FALLBACK_VIA_MARKER)))}
+                attempt_started = _now()
+                redaction_secrets.update(credential_values(attempt_headers))
+                async with session.request(request.method, attempt_url, headers=attempt_headers,
+                                           data=attempt_body, allow_redirects=False) as upstream_response:
+                    response_status = upstream_response.status
+                    response_headers = upstream_response.headers
+                    # Only bounded error bodies are inspected, before downstream headers exist.
+                    buffered = b""
+                    if response_status in (402, 429) and not using_fallback and fallback:
+                        pieces = bytearray()
+                        while len(pieces) <= 65536 and not upstream_response.content.at_eof():
+                            chunk = await upstream_response.content.read(65537 - len(pieces))
+                            if not chunk:
+                                break
+                            pieces.extend(chunk)
+                            response_body.extend(chunk)
+                        buffered = bytes(pieces)
+                        reason = (classify_exhaustion(response_status, buffered)
+                                  if len(buffered) <= 65536 and upstream_response.content.at_eof() else None)
+                        if reason is not None:
+                            fallback = fallback_policy.request(provider=provider, method=request.method,
+                                                               path="/" + tail, body=request_body, account=scope)
+                        if reason is not None and fallback is not None:
+                            attempts.append(_attempt_record(number=len(attempts) + 1, provider=provider,
+                                model=model, status=response_status, reason=reason.value, body=buffered,
+                                headers=response_headers, started_at=attempt_started, committed=False,
+                                terminal_class="exhaustion", policy=fallback_policy))
+                            fallback_policy.mark_exhausted(scope, provider, model)
+                            using_fallback = True
+                            retry_reason = reason.value
+                            response_body.clear()
+                            continue
+                    downstream = web.StreamResponse(status=response_status, reason=upstream_response.reason,
+                                                    headers=_response_headers(upstream_response.headers))
+                    await downstream.prepare(request)
+                    if buffered:
+                        await downstream.write(buffered)
+                    async for chunk in upstream_response.content.iter_chunked(64 * 1024):
+                        response_body.extend(chunk)
+                        await downstream.write(chunk)
                     await downstream.write_eof()
-                except (ConnectionError, RuntimeError):
-                    pass
+                    attempts.append(_attempt_record(number=len(attempts) + 1, provider=final_provider,
+                        model=attempt_model, status=response_status, reason=retry_reason, body=bytes(response_body),
+                        headers=response_headers, started_at=attempt_started, committed=True,
+                        terminal_class="success" if response_status < 400 else "upstream_error", policy=fallback_policy))
+                    break
+        except Exception:
+            # A prepared response can only be terminated; replay would duplicate output.
+            committed = downstream is not None and downstream.prepared
+            status_kind = "upstream_midstream_error" if committed else "upstream_connect_error"
+            attempts.append(_attempt_record(number=len(attempts) + 1, provider=final_provider,
+                model=attempt_model, status=response_status if committed else 502,
+                reason="midstream_failure" if committed else "transport_error", body=bytes(response_body),
+                headers=response_headers, started_at=attempt_started, committed=committed,
+                terminal_class="midstream_failure" if committed else "transport_failure", policy=fallback_policy))
+            if downstream is not None and downstream.prepared:
+                if request.transport is not None:
+                    request.transport.close()
             else:
-                status_kind = "upstream_connect_error"
                 response_status = 502
                 response_headers = {}
-                response_body.extend(str(exc).encode("utf-8", errors="replace"))
+                response_body = bytearray(b"upstream request failed")
                 downstream = web.Response(status=502, text="upstream request failed")
 
         intents = await classify_task
@@ -550,7 +752,7 @@ def build_app(
         event = CaptureEvent.from_bytes(
             event_id=str(uuid.uuid4()),
             provider=provider,
-            upstream=upstream,
+            upstream=final_upstream,
             method=request.method,
             path="/" + tail,
             query=request.query_string,
@@ -564,6 +766,10 @@ def build_app(
             latency_ms=latency_ms,
             intents=intents,
             status_kind=status_kind,
+            attribution=attribution,
+            attempts=attempts,
+            final_provider=final_provider,
+            redaction_secrets=redaction_secrets,
         )
         await recorder.record(event)
         _schedule_expert_ingest(request.app, expert_plane, event, request_body)
