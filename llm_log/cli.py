@@ -8,6 +8,7 @@ from pathlib import Path
 from aiohttp import web
 
 from .classifier import PrologClassifier
+from .profiles import load_profile
 from .expert_adapter import SubprocessExpertPlane
 from .expert_admin import install_expert_admin_listener
 from .expert_cli import add_expert_subcommands, run as run_expert_command
@@ -50,6 +51,11 @@ def parser() -> argparse.ArgumentParser:
     serve.add_argument("--fallback-config", type=Path, help="opt-in JSON routing policy; credentials referenced by environment name")
     serve.add_argument("--attribution-token-env", help="environment variable containing the internal caller authentication token")
     serve.add_argument("--trusted-attribution", type=Path, help="operator JSON object of fixed internal principal attribution")
+    serve.add_argument(
+        "--outbound-profile",
+        type=Path,
+        help="operator JSON profile normalizing application identity and stripping local metadata headers before egress",
+    )
     serve.add_argument(
         "--expert-service-bin",
         type=Path,
@@ -135,6 +141,7 @@ def _serve(args: argparse.Namespace) -> None:
         fallback_policy=_fallback_config(args.fallback_config),
         trusted_attribution_token_env=args.attribution_token_env,
         trusted_attribution=json.loads(args.trusted_attribution.read_text()) if args.trusted_attribution else None,
+        outbound_profile=load_profile(args.outbound_profile) if args.outbound_profile else None,
     )
     if expert_plane is not None:
         install_expert_admin_listener(

@@ -1,0 +1,15 @@
+:PROPERTIES:
+:ID:       llm-log-midstream-abort-contract-divergence
+:END:
+#+title: Midstream abort semantics diverged between stream-integrity and routing contracts
+#+filetags: :llm-log:issue:transport:
+
+The stream-integrity branch (#67) and the routing failover work both changed the
+prepared-midstream-abort path in the Python proxy with incompatible
+client-visible choices: graceful chunked EOF versus abrupt transport close.
+Merging them also silently combined raw-body expert classification with the
+credential-redaction pipeline, and an unguarded expert-plane call in backfill
+replay that older planes do not implement.
+
+* Implemented resolution
+- [[id:llm-log-reconciled-midstream-termination-capture][Reconcile midstream termination with capture integrity]]

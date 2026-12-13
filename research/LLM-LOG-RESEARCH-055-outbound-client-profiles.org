@@ -1,0 +1,76 @@
+#+title: Operator-selected outbound client profiles (UA/client hiding) on the Python transport
+#+startup: overview
+#+filetags: :llm-log:research:privacy:transport:
+
+* Scope
+Reconciles #71/#105 with the current Python capture transport. One bounded
+slice: a versioned, operator-selected outbound profile that normalizes
+application-identity headers (User-Agent, X-Title) and strips configured
+local metadata headers before provider egress. It wires UA/client hiding for
+the operators' own harnesses (OpenCode, Codex, Claude Code, gptel, Hermes,
+OpenClaw, Agent Zero) without the #70 request scheduler and without the
+stacked Common Lisp rate/profile drafts (#74/#77).
+
+* Analyze
+The Python proxy already strips an unconditional internal namespace
+(=X-LLM-Log-*=) at egress in =_REQUEST_DROP=. Client-identifying metadata
+(=User-Agent=, SDK fingerprint headers such as =x-stainless-*=, =x-app=,
+OpenRouter app attribution) currently passes through verbatim, and recorded
+captures keep the original client headers, which is the provenance record.
+
+Issue #105 requires: operator-selected, versioned profiles; normalize only
+allowed application identity headers; strip configured local metadata; never
+alter credentials, routing authority, prompts, tool semantics or quota-group
+ownership; keep original local source-harness provenance separate from egress
+presentation. The draft stacked profile work (#77) validates the same shape on
+the Common Lisp transport but is blocked behind the #74 scheduler; this slice
+is unstacked and lands on the live capture runtime.
+
+* Design
+New module =llm_log/profiles.py=, schema version 1:
+
+#+begin_src json
+{"schema_version": 1, "name": "opencode",
+ "user_agent": "opencode", "x_title": "opencode",
+ "remove_headers": ["x-stainless-lang", "x-stainless-package-version",
+                    "x-stainless-os", "x-stainless-arch",
+                    "x-stainless-runtime", "x-stainless-runtime-version",
+                    "x-stainless-retry-count", "x-stainless-timeout",
+                    "x-stainless-async-client", "x-app"]}
+#+end_src
+
+- Loaded by =--outbound-profile PATH= (operator JSON, matching the
+  =--fallback-config= pattern).
+- =build_app(..., outbound_profile=...)= applies =apply_profile()= after the
+  hop-by-hop drop on both egress paths: finite HTTP attempt headers and the
+  WebSocket handshake headers.
+- No profile configured = today's bytes exactly (transparent regression
+  boundary). Fallback-dispatched retries (#95) keep their own headers this
+  slice; covering them is a follow-up join.
+- Validation (=ValueError=, fail closed at startup): CR/LF in any value;
+  header names outside =[A-Za-z0-9-]{1,64}=; duplicate removal entries;
+  removal of credential/framing headers (authorization, proxy-authorization,
+  cookie, x-api-key, host, content-length, transfer-encoding, connection, te,
+  upgrade, trailer, keep-alive, expect); unknown =schema_version=; empty or
+  non-slug =name=.
+
+* RED-first acceptance
+Fixtures upstream echo the request headers they saw; the capture event keeps
+the original client headers.
+
+1. No profile: upstream sees the client's verbatim =User-Agent= and metadata
+   headers (transparent baseline).
+2. =opencode= profile: upstream sees normalized =User-Agent= / =X-Title=,
+   configured metadata headers absent, =Authorization= intact; capture still
+   records the original client =User-Agent= (provenance separation).
+3. WebSocket handshake applies the same profile.
+4. Injection guard: CR/LF in =user_agent= or =x_title= is rejected.
+5. Removal guard: credential/framing headers cannot be removed.
+6. Name guard: invalid header names, duplicate entries, unknown schema
+   version, non-slug name are rejected.
+7. CLI: missing file or invalid JSON fails closed at startup.
+
+* Excluded
+Scheduler/admission (#70/#75), queue-status SSE (#105 second half), Common
+ Lisp transport profiles (#77), fallback-retry header joins, prompt/body
+ rewriting (#17 Beagle scope), credential handling of any kind.

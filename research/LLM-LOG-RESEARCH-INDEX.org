@@ -16,6 +16,7 @@ the forwarding-only Common Lisp package.
 
 | Document | Title | Status |
 |---+---+---|
+| [[file:LLM-LOG-RESEARCH-055-outbound-client-profiles.org][055]] | Operator-selected outbound client profiles (UA/client hiding) | IMPLEMENTED on Python transport; CI pending billing unlock |
 | [[file:LLM-LOG-RESEARCH-054-subscription-capture-history.org][054]] | Subscription capture, attempt accounting, and exported history mining | IMPLEMENTED; live acceptance unverified |
 | [[file:LLM-LOG-RESEARCH-001-capture-proxy-symbolic-corpus.org][001]] | Capture proxy + symbolic corpus (ARADR-001) | APPROVED (superseded where Python is assigned runtime ownership) |
 | [[file:LLM-LOG-RESEARCH-004-symbolic-expert-plane.org][004]] | ARADR-004: symbolic expert plane | APPROVED |

@@ -1,0 +1,32 @@
+#+title: LLM-LOG-EVIDENCE-049 Outbound client profiles GREEN
+#+filetags: :llm-log:evidence:privacy:transport:
+
+* What changed
+Operator-selected outbound client profiles (schema 1) on the Python capture
+transport: =llm_log/profiles.py=, egress application in =llm_log/proxy.py=
+(finite attempt headers and WebSocket handshake), =--outbound-profile PATH=
+in =llm_log/cli.py=. Design: =../research/LLM-LOG-RESEARCH-055-outbound-client-profiles.org=.
+
+* Executed RED → GREEN evidence
+All commands executed on branch =feat/71-outbound-client-profiles= through
+=prolog-verify observe= (machine-recorded argv, exit status, output digest).
+
+- RED: =nix develop -c python -m unittest tests.test_outbound_profile= before
+  implementation: 1 error (ModuleNotFoundError: =llm_log.profiles= absent).
+- GREEN (module scope): =nix develop -c python -m unittest
+  tests.test_outbound_profile= → 12 tests OK.
+- GREEN (full suite): =nix develop -c python -m unittest discover -s tests= →
+  201 tests OK.
+- Package: =nix build -L .#llm-log= → success. One intermediate build failure
+  was environmental, not contractual: Nix flakes only see git-tracked files,
+  so the untracked =profiles.py= was absent from the build tree until the
+  feature commit; the build passed immediately after tracking.
+- CLI fail-closed smoke: valid profile loads (name, 10 removal headers, UA);
+  missing file fails closed (FileNotFoundError); a profile attempting
+  =remove_headers: ["authorization"]= fails closed (ValueError).
+
+* Notes
+The earlier =nix build= failure produced 12 test-module import errors, all
+=ModuleNotFoundError: No module named 'llm_log.profiles'= from the flake's
+tracked-tree source — the same failure class as committing a new module and
+forgetting =git add=. Recorded as a recurring symptom, not a package defect.

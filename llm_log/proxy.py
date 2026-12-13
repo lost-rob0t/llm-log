@@ -15,8 +15,10 @@ from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, WSMsgType, web
 
 from .analytics import install_analytics_routes
 from .expert_adapter import SubprocessExpertPlane
+from .expert_capture import expert_response_payload, expert_usage_payload
 from .recorder import CaptureEvent, RecorderActor, WebSocketFrame, token_usage, provider_usage, provider_metadata
 from .privacy import credential_values, redact_known
+from .profiles import OutboundProfile, apply_profile
 from .routing import FALLBACK_VIA_MARKER, FallbackPolicy, ProviderPolicyConflict, account_scope, classify_exhaustion
 
 _HOP_BY_HOP = {
@@ -197,40 +199,73 @@ def _expert_base_payload(event: CaptureEvent) -> dict:
     }
 
 
-async def _expert_ingest(expert_plane, event: CaptureEvent, request_body: bytes) -> None:
+async def _best_effort_expert_call(method, **kwargs):
     try:
-        payload = _expert_base_payload(event)
-        await expert_plane.observe_request(
-            event_id=event.event_id,
-            payload=payload,
-            session_id="proxy",
-            task_id="proxy",
-        )
-        from .expert_capture import expert_usage_payload
-        if hasattr(expert_plane, "observe_usage"):
-            usage = expert_usage_payload(event.as_json())
-            if usage is not None:
-                await expert_plane.observe_usage(event_id=event.event_id, payload=usage, session_id="proxy", task_id="proxy")
-        if hasattr(expert_plane, "record_outcome_evidence"):
-            from .session_mining import replay_mined_failures
-            await replay_mined_failures(expert_plane, event.as_json())
-        safe_body = event.request_body.get("text", "").encode("utf-8")
-        message = _extract_user_message(safe_body)
-        if message:
-            await expert_plane.classify_request(
+        return await method(**kwargs)
+    except Exception:
+        return None
+
+
+async def _expert_ingest(expert_plane, event: CaptureEvent, request_body: bytes) -> None:
+    payload = _expert_base_payload(event)
+    await _best_effort_expert_call(
+        expert_plane.observe_request,
+        event_id=event.event_id,
+        payload=payload,
+        session_id="proxy",
+        task_id="proxy",
+    )
+
+    captured = event.as_json()
+
+    if hasattr(expert_plane, "observe_response"):
+        try:
+            response_payload = expert_response_payload(captured)
+        except (TypeError, ValueError):
+            response_payload = None
+        if response_payload is not None:
+            await _best_effort_expert_call(
+                expert_plane.observe_response,
                 event_id=event.event_id,
-                payload={
-                    **payload,
-                    "message": message,
-                    "user_message_id": "um-" + event.event_id[:8],
-                    "request_id": event.event_id,
-                    "client": "proxy",
-                },
+                payload=response_payload,
                 session_id="proxy",
                 task_id="proxy",
             )
-    except Exception:
-        return
+
+    if hasattr(expert_plane, "observe_usage"):
+        try:
+            usage_payload = expert_usage_payload(captured)
+        except (TypeError, ValueError):
+            usage_payload = None
+        if usage_payload is not None:
+            await _best_effort_expert_call(
+                expert_plane.observe_usage,
+                event_id=event.event_id,
+                payload=usage_payload,
+                session_id="proxy",
+                task_id="proxy",
+            )
+
+    if hasattr(expert_plane, "record_outcome_evidence"):
+        from .session_mining import replay_mined_failures
+        await replay_mined_failures(expert_plane, captured)
+
+    safe_body = event.request_body.get("text", "").encode("utf-8")
+    message = _extract_user_message(safe_body)
+    if message and hasattr(expert_plane, "classify_request"):
+        await _best_effort_expert_call(
+            expert_plane.classify_request,
+            event_id=event.event_id,
+            payload={
+                **payload,
+                "message": message,
+                "user_message_id": "um-" + event.event_id[:8],
+                "request_id": event.event_id,
+                "client": "proxy",
+            },
+            session_id="proxy",
+            task_id="proxy",
+        )
 
 
 def _schedule_expert_ingest(
@@ -313,6 +348,7 @@ async def _proxy_websocket(
     session: ClientSession,
     expert_plane: ExpertPlane | None,
     attribution: Mapping[str, str],
+    outbound_profile: OutboundProfile | None = None,
 ) -> web.StreamResponse:
     event_id = str(uuid.uuid4())
     started_at = _now()
@@ -325,7 +361,7 @@ async def _proxy_websocket(
     try:
         upstream_socket = await session.ws_connect(
             _websocket_url(upstream_url),
-            headers=_websocket_request_headers(request.headers),
+            headers=apply_profile(_websocket_request_headers(request.headers), outbound_profile),
             protocols=protocols,
             autoping=True,
         )
@@ -348,6 +384,7 @@ async def _proxy_websocket(
             completed_at=completed_at,
             latency_ms=round((time.perf_counter() - started) * 1000),
             transport="websocket",
+            status_kind="upstream_connect_error",
             attribution=attribution,
             final_provider=provider,
             attempts=[_attempt_record(number=1, provider=provider, model=None, status=502,
@@ -521,6 +558,7 @@ def build_app(
     fallback_policy: FallbackPolicy | None = None,
     trusted_attribution_token_env: str | None = None,
     trusted_attribution: Mapping[str, str] | None = None,
+    outbound_profile: OutboundProfile | None = None,
 ) -> web.Application:
     normalized = {name: url.rstrip("/") for name, url in upstreams.items()}
     app = web.Application(client_max_size=1024**3)
@@ -593,6 +631,7 @@ def build_app(
                 classifier=classifier,
                 session=session,
                 attribution=attribution,
+                outbound_profile=outbound_profile,
             )
 
         request_body = await request.read()
@@ -602,12 +641,15 @@ def build_app(
         response_body = bytearray()
         response_status = 502
         response_headers: Mapping[str, str] = {}
+        downstream: web.StreamResponse | None = None
+        status_kind = "upstream"
 
         attempts = []
         final_provider = provider
         final_upstream = upstream
         downstream = None
         model = None
+        status_kind = "upstream"
         try:
             parsed = json.loads(request_body)
             model = parsed.get("model") if isinstance(parsed, dict) else None
@@ -631,7 +673,7 @@ def build_app(
                                                path="/" + tail, body=request_body, account=scope)
             using_fallback = fallback is not None
         attempt_url = upstream_url
-        attempt_headers = _request_headers(request.headers)
+        attempt_headers = apply_profile(_request_headers(request.headers), outbound_profile)
         attempt_body = request_body
         redaction_secrets = set()
         attempt_model = model
@@ -693,6 +735,7 @@ def build_app(
         except Exception:
             # A prepared response can only be terminated; replay would duplicate output.
             committed = downstream is not None and downstream.prepared
+            status_kind = "upstream_midstream_error" if committed else "upstream_connect_error"
             attempts.append(_attempt_record(number=len(attempts) + 1, provider=final_provider,
                 model=attempt_model, status=response_status if committed else 502,
                 reason="midstream_failure" if committed else "transport_error", body=bytes(response_body),
@@ -726,6 +769,7 @@ def build_app(
             completed_at=completed_at,
             latency_ms=latency_ms,
             intents=intents,
+            status_kind=status_kind,
             attribution=attribution,
             attempts=attempts,
             final_provider=final_provider,
@@ -733,6 +777,7 @@ def build_app(
         )
         await recorder.record(event)
         _schedule_expert_ingest(request.app, expert_plane, event, request_body)
+        assert downstream is not None
         return downstream
 
     app.on_startup.append(startup)
