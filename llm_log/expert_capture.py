@@ -255,12 +255,14 @@ async def replay_capture_event(
             task_id="backfill",
         )
 
-    response = await expert_plane.observe_response(
-        event_id=event_id,
-        payload=expert_response_payload(event),
-        session_id="backfill",
-        task_id="backfill",
-    )
+    response = None
+    if hasattr(expert_plane, "observe_response"):
+        response = await expert_plane.observe_response(
+            event_id=event_id,
+            payload=expert_response_payload(event),
+            session_id="backfill",
+            task_id="backfill",
+        )
 
     usage = None
     usage_payload = expert_usage_payload(event)
