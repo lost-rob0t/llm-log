@@ -1,0 +1,23 @@
+:PROPERTIES:
+:ID:       llm-log-reconciled-midstream-termination-capture
+:END:
+#+title: Reconcile midstream termination with capture integrity
+#+filetags: :llm-log:solution:transport:
+
+* Resolves
+[[id:llm-log-midstream-abort-contract-divergence][Midstream abort semantics diverged between stream-integrity and routing contracts]]
+
+* Invariants
+A prepared downstream response that fails midstream is terminated abruptly with
+no replay and no synthetic 502; the client observes the truncation as a payload
+error. The capture still records the partial upstream response status with
+=status_kind=, =stream_completed= and =finish_reason= integrity metadata.
+
+Stream-state parsing runs on pre-redaction bytes; =reported_total_tokens= stays
+authoritative and the legacy =total_tokens= fallback derives only from known
+input/output counters. Expert ingest is fail-open per call: =observe_response=
+is capability-guarded in both live ingest and backfill replay, and user-message
+classification consumes the redacted captured body, never raw client bytes.
+
+The failover attempt loop remains the only upstream dispatch path; each attempt
+contributes its own credential values to the capture-only redaction context.
