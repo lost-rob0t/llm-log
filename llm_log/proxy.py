@@ -18,6 +18,7 @@ from .expert_adapter import SubprocessExpertPlane
 from .expert_capture import expert_response_payload, expert_usage_payload
 from .recorder import CaptureEvent, RecorderActor, WebSocketFrame, token_usage, provider_usage, provider_metadata
 from .privacy import credential_values, redact_known
+from .profiles import OutboundProfile, apply_profile
 from .routing import FALLBACK_VIA_MARKER, FallbackPolicy, ProviderPolicyConflict, account_scope, classify_exhaustion
 
 _HOP_BY_HOP = {
@@ -347,6 +348,7 @@ async def _proxy_websocket(
     session: ClientSession,
     expert_plane: ExpertPlane | None,
     attribution: Mapping[str, str],
+    outbound_profile: OutboundProfile | None = None,
 ) -> web.StreamResponse:
     event_id = str(uuid.uuid4())
     started_at = _now()
@@ -359,7 +361,7 @@ async def _proxy_websocket(
     try:
         upstream_socket = await session.ws_connect(
             _websocket_url(upstream_url),
-            headers=_websocket_request_headers(request.headers),
+            headers=apply_profile(_websocket_request_headers(request.headers), outbound_profile),
             protocols=protocols,
             autoping=True,
         )
@@ -556,6 +558,7 @@ def build_app(
     fallback_policy: FallbackPolicy | None = None,
     trusted_attribution_token_env: str | None = None,
     trusted_attribution: Mapping[str, str] | None = None,
+    outbound_profile: OutboundProfile | None = None,
 ) -> web.Application:
     normalized = {name: url.rstrip("/") for name, url in upstreams.items()}
     app = web.Application(client_max_size=1024**3)
@@ -628,6 +631,7 @@ def build_app(
                 classifier=classifier,
                 session=session,
                 attribution=attribution,
+                outbound_profile=outbound_profile,
             )
 
         request_body = await request.read()
@@ -669,7 +673,7 @@ def build_app(
                                                path="/" + tail, body=request_body, account=scope)
             using_fallback = fallback is not None
         attempt_url = upstream_url
-        attempt_headers = _request_headers(request.headers)
+        attempt_headers = apply_profile(_request_headers(request.headers), outbound_profile)
         attempt_body = request_body
         redaction_secrets = set()
         attempt_model = model
