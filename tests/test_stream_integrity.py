@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientPayloadError, ClientSession, ClientTimeout, web
 
 from llm_log.proxy import build_app
 from llm_log.recorder import RecorderActor
@@ -120,12 +120,14 @@ class StreamIntegrityTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(event["stream_completed"], True)
         self.assertEqual(event["finish_reason"], "stop")
 
-    async def test_midstream_upstream_abort_keeps_prepared_response_and_records_failure(self):
-        status, body = await self._post("/v1/abrupt")
+    async def test_midstream_upstream_abort_records_failure(self):
+        # main's pinned routing contract: a prepared midstream failure is
+        # terminated abruptly (ClientPayloadError), never replayed and never
+        # replaced by a synthetic 502. The capture still records the partial
+        # 200 with truncated-stream integrity metadata.
+        with self.assertRaises(ClientPayloadError):
+            await self._post("/v1/abrupt")
 
-        self.assertEqual(status, 200)
-        self.assertIn(b'"content":"one"', body)
-        self.assertNotIn(b"upstream request failed", body)
         event = await self._event()
         self.assertEqual(event["response_status"], 200)
         self.assertEqual(event["status_kind"], "upstream_midstream_error")
